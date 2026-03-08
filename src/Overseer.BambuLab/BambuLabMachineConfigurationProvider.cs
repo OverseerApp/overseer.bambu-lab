@@ -1,15 +1,15 @@
 using Overseer.Server.Integration.Common;
 using Overseer.Server.Integration.Machines;
 
-namespace Overseer.BambuLabs;
+namespace Overseer.BambuLab;
 
-public class BambuMachineConfigurationProvider : IMachineConfigurationProvider<BambuMachine>
+public class BambuLabMachineConfigurationProvider : IMachineConfigurationProvider<BambuLabMachine>
 {
-  public Task<BambuMachine> Configure(Machine machine)
+  public Task<BambuLabMachine> Configure(Machine machine)
   {
-    var updatedMachine = new BambuMachine(machine);
+    var updatedMachine = new BambuLabMachine(machine);
 
-    if (string.IsNullOrWhiteSpace(updatedMachine.Url))
+    if (string.IsNullOrWhiteSpace(updatedMachine.IpAddress))
     {
       throw new OverseerException("invalid_request", "The IP address is required.");
     }

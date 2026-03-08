@@ -1,10 +1,10 @@
 using Overseer.Server.Integration.Machines;
 
-namespace Overseer.BambuLabs.IntegrationTests;
+namespace Overseer.BambuLab.IntegrationTests;
 
 public class BambuIntegrationTests
 {
-  private BambuMachine CreateMachine()
+  private BambuLabMachine CreateMachine()
   {
     var url = Environment.GetEnvironmentVariable("BAMBU_IP_ADDRESS");
     var serial = Environment.GetEnvironmentVariable("BAMBU_SERIAL");
@@ -19,17 +19,17 @@ public class BambuIntegrationTests
     if (string.IsNullOrEmpty(accessCode))
       throw new InvalidOperationException("BAMBU_ACCESS_CODE environment variable is not set.");
 
-    return new BambuMachine
+    return new BambuLabMachine
     {
       Id = 1,
       Name = "Test Bambu",
-      Url = url,
+      IpAddress = url,
       Serial = serial,
       AccessCode = accessCode,
     };
   }
 
-  private static async Task<MachineStatus> GetStatusAsync(BambuMachineProvider provider, BambuMachine machine)
+  private static async Task<MachineStatus> GetStatusAsync(BambuLabMachineProvider provider, BambuLabMachine machine)
   {
     var tcs = new TaskCompletionSource<MachineStatus>();
 
@@ -58,7 +58,7 @@ public class BambuIntegrationTests
   {
     // Setup: Bambu Lab printer should be connected but not printing.
     var machine = CreateMachine();
-    var provider = new BambuMachineProvider();
+    var provider = new BambuLabMachineProvider();
 
     var status = await GetStatusAsync(provider, machine);
 
@@ -70,7 +70,7 @@ public class BambuIntegrationTests
   {
     // Setup: Bambu Lab printer should be actively printing a job.
     var machine = CreateMachine();
-    var provider = new BambuMachineProvider();
+    var provider = new BambuLabMachineProvider();
 
     var status = await GetStatusAsync(provider, machine);
 

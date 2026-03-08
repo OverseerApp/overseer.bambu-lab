@@ -1,14 +1,14 @@
 using System.Text.Json.Serialization;
 using Overseer.Server.Integration.Machines;
 
-namespace Overseer.BambuLabs;
+namespace Overseer.BambuLab;
 
-[MachineType("BambuLabs")]
-public record BambuMachine : Machine
+[MachineType("BambuLab")]
+public record BambuLabMachine : Machine
 {
-  public BambuMachine() { }
+  public BambuLabMachine() { }
 
-  public BambuMachine(Machine? machine)
+  public BambuLabMachine(Machine? machine)
   {
     if (machine is not null)
     {
@@ -30,17 +30,16 @@ public record BambuMachine : Machine
     isRequired: true,
     displayType: MachinePropertyDisplayType.SetupOnly
   )]
-  public string? Url
+  public string? IpAddress
   {
-    get => GetProperty<string?>(nameof(Url));
-    set => SetProperty(nameof(Url), value ?? string.Empty);
+    get => GetProperty<string?>(nameof(IpAddress));
+    set => SetProperty(nameof(IpAddress), value ?? string.Empty);
   }
 
   [MachineProperty(
     displayName: "Serial Number",
     description: "The serial number of the printer, found in the printer's settings menu.",
-    isRequired: true,
-    displayType: MachinePropertyDisplayType.SetupOnly
+    isRequired: true
   )]
   public string? Serial
   {
@@ -52,7 +51,7 @@ public record BambuMachine : Machine
     displayName: "Access Code",
     description: "The LAN access code, found in the printer's Network settings under LAN Mode.",
     isRequired: true,
-    displayType: MachinePropertyDisplayType.SetupOnly
+    isSensitive: true
   )]
   public string? AccessCode
   {
@@ -60,16 +59,6 @@ public record BambuMachine : Machine
     set => SetProperty(nameof(AccessCode), value ?? string.Empty);
   }
 
-  /// <summary>
-  /// The webcam URL must be provided by the user as it requires a proxy to access the RTSP stream.
-  /// </summary>
-  [MachineProperty(displayName: "Webcam URL", description: "Optional URL for the webcam stream. Requires a proxy to access the printer's RTSP stream.")]
-  public override string? WebcamUrl
-  {
-    get => base.WebcamUrl;
-    set => base.WebcamUrl = value;
-  }
-
   [JsonIgnore]
-  internal string? MqttHost => Url;
+  internal string? MqttHost => IpAddress;
 }

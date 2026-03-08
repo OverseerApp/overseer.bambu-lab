@@ -4,15 +4,15 @@ using System.Text.Json;
 using System.Timers;
 using log4net;
 using MQTTnet;
-using Overseer.BambuLabs.Models;
+using Overseer.BambuLab.Models;
 using Overseer.Server.Integration.Machines;
 using Timer = System.Timers.Timer;
 
-namespace Overseer.BambuLabs;
+namespace Overseer.BambuLab;
 
-public sealed class BambuMachineProvider : IMachineProvider<BambuMachine>
+public sealed class BambuLabMachineProvider : IMachineProvider<BambuLabMachine>
 {
-  static readonly ILog Log = LogManager.GetLogger(typeof(BambuMachineProvider));
+  static readonly ILog Log = LogManager.GetLogger(typeof(BambuLabMachineProvider));
 
   const string MqttUsername = "bblp";
   const int MqttPort = 8883;
@@ -24,12 +24,12 @@ public sealed class BambuMachineProvider : IMachineProvider<BambuMachine>
 
   public event EventHandler<MachineStatusEventArgs>? StatusUpdated;
 
-  BambuMachine? _machine;
+  BambuLabMachine? _machine;
   IMqttClient? _mqttClient;
   Timer? _timer;
   DateTime? _lastStatusUpdate;
 
-  readonly Lock _lockObject = new();
+  readonly SemaphoreSlim _semaphore = new(1, 1);
   volatile bool _isConnecting = false;
   int _connectionAttempts = 0;
   DateTime? _lastConnectionAttempt;
@@ -44,8 +44,11 @@ public sealed class BambuMachineProvider : IMachineProvider<BambuMachine>
   public void Start<TMachine>(int interval, TMachine machine)
     where TMachine : Machine, new()
   {
-    _machine = machine as BambuMachine ?? new BambuMachine(machine);
+    _machine = machine as BambuLabMachine ?? new BambuLabMachine(machine);
     _connectionAttempts = 0;
+    _lastStatusUpdate = null;
+    _lastConnectionAttempt = null;
+    _isConnecting = false;
 
     Task.Run(Connect);
 
@@ -68,9 +71,14 @@ public sealed class BambuMachineProvider : IMachineProvider<BambuMachine>
   async void OnTimerElapsed(object? sender, ElapsedEventArgs e)
   {
     bool shouldReconnect = false;
-    lock (_lockObject)
+    await _semaphore.WaitAsync();
+    try
     {
       shouldReconnect = _mqttClient == null || !_mqttClient.IsConnected;
+    }
+    finally
+    {
+      _semaphore.Release();
     }
 
     if (shouldReconnect && !_isConnecting)
@@ -84,15 +92,17 @@ public sealed class BambuMachineProvider : IMachineProvider<BambuMachine>
     if (_lastStatusUpdate.HasValue && DateTime.UtcNow.Subtract(_lastStatusUpdate.Value).TotalMilliseconds < (_timer?.Interval ?? 0))
       return;
 
-    lock (_lockObject)
+    await _semaphore.WaitAsync();
+    try
     {
       if (_mqttClient != null && _mqttClient.IsConnected)
       {
-        Task.Run(async () =>
+        var client = _mqttClient;
+        _ = Task.Run(async () =>
         {
           try
           {
-            await _mqttClient.PublishAsync(
+            await client.PublishAsync(
               new MqttApplicationMessageBuilder()
                 .WithTopic($"device/{_machine!.Serial}/request")
                 .WithPayload(JsonSerializer.SerializeToUtf8Bytes(new { pushing = new { command = "pushall" } }))
@@ -106,16 +116,26 @@ public sealed class BambuMachineProvider : IMachineProvider<BambuMachine>
         });
       }
     }
+    finally
+    {
+      _semaphore.Release();
+    }
   }
 
   async Task Connect()
   {
-    lock (_lockObject)
+    await _semaphore.WaitAsync();
+    try
     {
       if (_mqttClient != null || _isConnecting)
         return;
+
       _isConnecting = true;
       _lastConnectionAttempt = DateTime.UtcNow;
+    }
+    finally
+    {
+      _semaphore.Release();
     }
 
     IMqttClient? newClient = null;
@@ -127,7 +147,7 @@ public sealed class BambuMachineProvider : IMachineProvider<BambuMachine>
         .WithProtocolVersion(MQTTnet.Formatter.MqttProtocolVersion.V311)
         .WithCredentials(MqttUsername, _machine!.AccessCode)
         .WithTlsOptions(options =>
-          options.UseTls().WithCertificateValidationHandler(args => args.Certificate.Issuer.Contains("BBL Technologies Co., Ltd"))
+          options.UseTls().WithCertificateValidationHandler(args => args.Certificate?.Issuer.Contains("BBL Technologies Co., Ltd") ?? false)
         )
         .WithTcpServer(_machine.MqttHost, MqttPort)
         .WithCleanSession()
@@ -146,10 +166,15 @@ public sealed class BambuMachineProvider : IMachineProvider<BambuMachine>
 
       await newClient.SubscribeAsync($"device/{_machine.Serial}/report");
 
-      lock (_lockObject)
+      await _semaphore.WaitAsync();
+      try
       {
         _mqttClient = newClient;
         _connectionAttempts = 0;
+      }
+      finally
+      {
+        _semaphore.Release();
       }
 
       Log.Info("Successfully connected to Bambu Lab printer");
@@ -161,9 +186,14 @@ public sealed class BambuMachineProvider : IMachineProvider<BambuMachine>
     }
     finally
     {
-      lock (_lockObject)
+      await _semaphore.WaitAsync();
+      try
       {
         _isConnecting = false;
+      }
+      finally
+      {
+        _semaphore.Release();
       }
     }
   }
@@ -231,8 +261,16 @@ public sealed class BambuMachineProvider : IMachineProvider<BambuMachine>
       {
         status.Progress = message.Print.Progress;
         status.EstimatedTimeRemaining = message.Print.RemainingTime * MinutesToSeconds;
-        var total = (int)(status.EstimatedTimeRemaining / (1 - status.Progress / 100.0));
-        status.ElapsedJobTime = total - status.EstimatedTimeRemaining;
+
+        if (status.Progress > 0 && status.Progress < 100)
+        {
+          var total = (int)(status.EstimatedTimeRemaining / (1 - status.Progress / 100.0));
+          status.ElapsedJobTime = Math.Max(0, total - status.EstimatedTimeRemaining);
+        }
+        else
+        {
+          status.ElapsedJobTime = 0;
+        }
       }
 
       status.Temperatures = new()
@@ -273,9 +311,14 @@ public sealed class BambuMachineProvider : IMachineProvider<BambuMachine>
   async Task SendPrintCommand(object command)
   {
     IMqttClient? client;
-    lock (_lockObject)
+    await _semaphore.WaitAsync();
+    try
     {
       client = _mqttClient;
+    }
+    finally
+    {
+      _semaphore.Release();
     }
 
     if (client == null || !client.IsConnected)
@@ -298,11 +341,16 @@ public sealed class BambuMachineProvider : IMachineProvider<BambuMachine>
 
   async Task DisconnectAndCleanup()
   {
-    IMqttClient? clientToDispose = null;
-    lock (_lockObject)
+    IMqttClient? clientToDispose;
+    await _semaphore.WaitAsync();
+    try
     {
       clientToDispose = _mqttClient;
       _mqttClient = null;
+    }
+    finally
+    {
+      _semaphore.Release();
     }
 
     if (clientToDispose != null)

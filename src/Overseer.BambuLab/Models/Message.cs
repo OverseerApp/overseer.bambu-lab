@@ -1,6 +1,6 @@
 using System.Text.Json.Serialization;
 
-namespace Overseer.BambuLabs.Models;
+namespace Overseer.BambuLab.Models;
 
 public class Message
 {
