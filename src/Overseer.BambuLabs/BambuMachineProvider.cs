@@ -1,0 +1,334 @@
+using System.Buffers;
+using System.Text;
+using System.Text.Json;
+using System.Timers;
+using log4net;
+using MQTTnet;
+using Overseer.BambuLabs.Models;
+using Overseer.Server.Integration.Machines;
+using Timer = System.Timers.Timer;
+
+namespace Overseer.BambuLabs;
+
+public sealed class BambuMachineProvider : IMachineProvider<BambuMachine>
+{
+  static readonly ILog Log = LogManager.GetLogger(typeof(BambuMachineProvider));
+
+  const string MqttUsername = "bblp";
+  const int MqttPort = 8883;
+  const string DefaultSequenceId = "0";
+  const int MinutesToSeconds = 60;
+  const int BedHeaterIndex = 0;
+  const int NozzleHeaterIndex = 1;
+  const int MaxConnectionAttempts = 5;
+
+  public event EventHandler<MachineStatusEventArgs>? StatusUpdated;
+
+  BambuMachine? _machine;
+  IMqttClient? _mqttClient;
+  Timer? _timer;
+  DateTime? _lastStatusUpdate;
+
+  readonly Lock _lockObject = new();
+  volatile bool _isConnecting = false;
+  int _connectionAttempts = 0;
+  DateTime? _lastConnectionAttempt;
+  readonly TimeSpan _backoffResetTime = TimeSpan.FromMinutes(5);
+
+  public Task PauseJob() => SendPrintCommand(new { sequence_id = DefaultSequenceId, command = "pause" });
+
+  public Task ResumeJob() => SendPrintCommand(new { sequence_id = DefaultSequenceId, command = "resume" });
+
+  public Task CancelJob() => SendPrintCommand(new { sequence_id = DefaultSequenceId, command = "stop" });
+
+  public void Start<TMachine>(int interval, TMachine machine)
+    where TMachine : Machine, new()
+  {
+    _machine = machine as BambuMachine ?? new BambuMachine(machine);
+    _connectionAttempts = 0;
+
+    Task.Run(Connect);
+
+    _timer?.Dispose();
+    _timer = new Timer(interval);
+    _timer.Elapsed += OnTimerElapsed;
+    _timer.AutoReset = true;
+    _timer.Start();
+  }
+
+  public void Stop()
+  {
+    _timer?.Stop();
+    _timer?.Dispose();
+    _timer = null;
+
+    Task.Run(async () => await DisconnectAndCleanup());
+  }
+
+  async void OnTimerElapsed(object? sender, ElapsedEventArgs e)
+  {
+    bool shouldReconnect = false;
+    lock (_lockObject)
+    {
+      shouldReconnect = _mqttClient == null || !_mqttClient.IsConnected;
+    }
+
+    if (shouldReconnect && !_isConnecting)
+    {
+      await DisconnectAndCleanup();
+      await ConnectWithBackoff();
+      return;
+    }
+
+    // Since updates are pushed via MQTT, only request a full update if none have arrived within the interval
+    if (_lastStatusUpdate.HasValue && DateTime.UtcNow.Subtract(_lastStatusUpdate.Value).TotalMilliseconds < (_timer?.Interval ?? 0))
+      return;
+
+    lock (_lockObject)
+    {
+      if (_mqttClient != null && _mqttClient.IsConnected)
+      {
+        Task.Run(async () =>
+        {
+          try
+          {
+            await _mqttClient.PublishAsync(
+              new MqttApplicationMessageBuilder()
+                .WithTopic($"device/{_machine!.Serial}/request")
+                .WithPayload(JsonSerializer.SerializeToUtf8Bytes(new { pushing = new { command = "pushall" } }))
+                .Build()
+            );
+          }
+          catch (Exception ex)
+          {
+            Log.Warn("Failed to send pushall command", ex);
+          }
+        });
+      }
+    }
+  }
+
+  async Task Connect()
+  {
+    lock (_lockObject)
+    {
+      if (_mqttClient != null || _isConnecting)
+        return;
+      _isConnecting = true;
+      _lastConnectionAttempt = DateTime.UtcNow;
+    }
+
+    IMqttClient? newClient = null;
+    try
+    {
+      var mqttFactory = new MqttClientFactory();
+      newClient = mqttFactory.CreateMqttClient();
+      var mqttClientOptions = new MqttClientOptionsBuilder()
+        .WithProtocolVersion(MQTTnet.Formatter.MqttProtocolVersion.V311)
+        .WithCredentials(MqttUsername, _machine!.AccessCode)
+        .WithTlsOptions(options =>
+          options.UseTls().WithCertificateValidationHandler(args => args.Certificate.Issuer.Contains("BBL Technologies Co., Ltd"))
+        )
+        .WithTcpServer(_machine.MqttHost, MqttPort)
+        .WithCleanSession()
+        .Build();
+
+      newClient.ApplicationMessageReceivedAsync += OnMessage;
+      newClient.DisconnectedAsync += OnDisconnected;
+
+      var result = await newClient.ConnectAsync(mqttClientOptions);
+      if (result.ResultCode != MqttClientConnectResultCode.Success)
+      {
+        Log.Error($"Failed to connect to MQTT server: {result.ResultCode}");
+        newClient?.Dispose();
+        return;
+      }
+
+      await newClient.SubscribeAsync($"device/{_machine.Serial}/report");
+
+      lock (_lockObject)
+      {
+        _mqttClient = newClient;
+        _connectionAttempts = 0;
+      }
+
+      Log.Info("Successfully connected to Bambu Lab printer");
+    }
+    catch (Exception ex)
+    {
+      Log.Error("Error connecting to Bambu Lab printer", ex);
+      newClient?.Dispose();
+    }
+    finally
+    {
+      lock (_lockObject)
+      {
+        _isConnecting = false;
+      }
+    }
+  }
+
+  async Task ConnectWithBackoff()
+  {
+    if (_lastConnectionAttempt.HasValue && DateTime.UtcNow - _lastConnectionAttempt.Value > _backoffResetTime)
+    {
+      Log.Info("Resetting connection attempts after backoff period");
+      _connectionAttempts = 0;
+    }
+
+    if (_connectionAttempts >= MaxConnectionAttempts)
+    {
+      Log.Warn($"Max connection attempts ({MaxConnectionAttempts}) reached. Waiting before retry.");
+      await Task.Delay(TimeSpan.FromMinutes(2));
+      _connectionAttempts = 0;
+      await Connect();
+      return;
+    }
+
+    var delay = Math.Min(1000 * Math.Pow(2, _connectionAttempts), 30000);
+    if (_connectionAttempts > 0)
+    {
+      Log.Info($"Waiting {delay}ms before connection attempt {_connectionAttempts + 1}");
+      await Task.Delay(TimeSpan.FromMilliseconds(delay));
+    }
+
+    _connectionAttempts++;
+    await Connect();
+  }
+
+  Task OnDisconnected(MqttClientDisconnectedEventArgs args)
+  {
+    Log.Warn($"MQTT client disconnected: {args.Reason}");
+    return Task.CompletedTask;
+  }
+
+  async Task OnMessage(MqttApplicationMessageReceivedEventArgs args)
+  {
+    try
+    {
+      var payload = args.ApplicationMessage.Payload;
+      var json = Encoding.UTF8.GetString(payload.IsSingleSegment ? payload.First.Span : (ReadOnlySpan<byte>)payload.ToArray()).TrimEnd('\0');
+
+      var message = JsonSerializer.Deserialize<Message>(json);
+      if (message?.Print?.GCodeState == null)
+        return;
+
+      var status = new MachineStatus
+      {
+        MachineId = _machine!.Id,
+        State = message.Print.GCodeState switch
+        {
+          "RUNNING" => MachineState.Operational,
+          "PREPARING" => MachineState.Operational,
+          "PAUSE" => MachineState.Paused,
+          "FINISH" => MachineState.Idle,
+          "FAILED" => MachineState.Idle,
+          _ => MachineState.Idle,
+        },
+      };
+
+      if (status.State != MachineState.Idle)
+      {
+        status.Progress = message.Print.Progress;
+        status.EstimatedTimeRemaining = message.Print.RemainingTime * MinutesToSeconds;
+        var total = (int)(status.EstimatedTimeRemaining / (1 - status.Progress / 100.0));
+        status.ElapsedJobTime = total - status.EstimatedTimeRemaining;
+      }
+
+      status.Temperatures = new()
+      {
+        {
+          BedHeaterIndex,
+          new MachineTemperatureStatus
+          {
+            HeaterIndex = BedHeaterIndex,
+            Actual = message.Print.BedTemperature,
+            Target = message.Print.BedTargetTemperature,
+          }
+        },
+        {
+          NozzleHeaterIndex,
+          new MachineTemperatureStatus
+          {
+            HeaterIndex = NozzleHeaterIndex,
+            Actual = message.Print.NozzleTemperature,
+            Target = message.Print.NozzleTargetTemperature,
+          }
+        },
+      };
+
+      _lastStatusUpdate = DateTime.UtcNow;
+      StatusUpdated?.Invoke(this, new MachineStatusEventArgs(status));
+    }
+    catch (JsonException ex)
+    {
+      Log.Warn("Failed to deserialize MQTT message", ex);
+    }
+    catch (Exception ex)
+    {
+      Log.Error("Error processing MQTT message", ex);
+    }
+  }
+
+  async Task SendPrintCommand(object command)
+  {
+    IMqttClient? client;
+    lock (_lockObject)
+    {
+      client = _mqttClient;
+    }
+
+    if (client == null || !client.IsConnected)
+      return;
+
+    try
+    {
+      await client.PublishAsync(
+        new MqttApplicationMessageBuilder()
+          .WithTopic($"device/{_machine!.Serial}/request")
+          .WithPayload(JsonSerializer.SerializeToUtf8Bytes(new { print = command }))
+          .Build()
+      );
+    }
+    catch (Exception ex)
+    {
+      Log.Warn("Failed to send print command", ex);
+    }
+  }
+
+  async Task DisconnectAndCleanup()
+  {
+    IMqttClient? clientToDispose = null;
+    lock (_lockObject)
+    {
+      clientToDispose = _mqttClient;
+      _mqttClient = null;
+    }
+
+    if (clientToDispose != null)
+    {
+      try
+      {
+        if (clientToDispose.IsConnected)
+        {
+          await clientToDispose.DisconnectAsync();
+        }
+      }
+      catch (Exception ex)
+      {
+        Log.Warn("Error during MQTT disconnect", ex);
+      }
+      finally
+      {
+        try
+        {
+          clientToDispose.Dispose();
+        }
+        catch (Exception ex)
+        {
+          Log.Warn("Error disposing MQTT client", ex);
+        }
+      }
+    }
+  }
+}
