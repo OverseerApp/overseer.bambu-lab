@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="Overseer.BambuLab/Overseer.BambuLab.csproj" />
+  <Project Path="Overseer.BambuLab.IntegrationTests/Overseer.BambuLab.IntegrationTests.csproj" />
+</Solution>
