@@ -10,7 +10,7 @@ using Timer = System.Timers.Timer;
 
 namespace Overseer.BambuLab;
 
-public sealed class BambuLabMachineProvider : IMachineProvider<BambuLabMachine>
+public sealed class BambuLabMachineProvider : IMachineProvider
 {
   static readonly ILog Log = LogManager.GetLogger(typeof(BambuLabMachineProvider));
 
@@ -22,12 +22,12 @@ public sealed class BambuLabMachineProvider : IMachineProvider<BambuLabMachine>
   const int NozzleHeaterIndex = 1;
   const int MaxConnectionAttempts = 5;
 
-  public event EventHandler<MachineStatusEventArgs>? StatusUpdated;
-
   BambuLabMachine? _machine;
   IMqttClient? _mqttClient;
   Timer? _timer;
   DateTime? _lastStatusUpdate;
+  IMachineStatusSink? _sink;
+  volatile bool _stopped = true;
 
   readonly SemaphoreSlim _semaphore = new(1, 1);
   volatile bool _isConnecting = false;
@@ -35,41 +35,83 @@ public sealed class BambuLabMachineProvider : IMachineProvider<BambuLabMachine>
   DateTime? _lastConnectionAttempt;
   readonly TimeSpan _backoffResetTime = TimeSpan.FromMinutes(5);
 
-  public Task PauseJob() => SendPrintCommand(new { sequence_id = DefaultSequenceId, command = "pause" });
+  public string MachineType => "BambuLab";
 
-  public Task ResumeJob() => SendPrintCommand(new { sequence_id = DefaultSequenceId, command = "resume" });
+  public ValueTask PauseJobAsync(CancellationToken cancellationToken = default) =>
+    new(SendPrintCommand(new { sequence_id = DefaultSequenceId, command = "pause" }));
 
-  public Task CancelJob() => SendPrintCommand(new { sequence_id = DefaultSequenceId, command = "stop" });
+  public ValueTask ResumeJobAsync(CancellationToken cancellationToken = default) =>
+    new(SendPrintCommand(new { sequence_id = DefaultSequenceId, command = "resume" }));
 
-  public void Start<TMachine>(int interval, TMachine machine)
-    where TMachine : Machine, new()
+  public ValueTask CancelJobAsync(CancellationToken cancellationToken = default) =>
+    new(SendPrintCommand(new { sequence_id = DefaultSequenceId, command = "stop" }));
+
+  public ValueTask StartAsync(Machine machine, int intervalMs, IMachineStatusSink sink, CancellationToken cancellationToken = default)
   {
+    ArgumentNullException.ThrowIfNull(machine);
+    ArgumentNullException.ThrowIfNull(sink);
+
     _machine = machine as BambuLabMachine ?? new BambuLabMachine(machine);
+    _sink = sink;
     _connectionAttempts = 0;
     _lastStatusUpdate = null;
     _lastConnectionAttempt = null;
     _isConnecting = false;
 
-    Task.Run(Connect);
+    _ = Connect();
 
-    _timer?.Dispose();
-    _timer = new Timer(interval);
+    StopTimer();
+    _timer = new Timer(intervalMs) { AutoReset = true };
     _timer.Elapsed += OnTimerElapsed;
-    _timer.AutoReset = true;
     _timer.Start();
+
+    _stopped = false;
+    return ValueTask.CompletedTask;
   }
 
-  public void Stop()
+  public async ValueTask StopAsync(CancellationToken cancellationToken = default)
   {
-    _timer?.Stop();
-    _timer?.Dispose();
-    _timer = null;
+    if (_stopped)
+      return;
 
-    Task.Run(async () => await DisconnectAndCleanup());
+    _stopped = true;
+    StopTimer();
+    _sink = null;
+
+    await DisconnectAndCleanup();
+  }
+
+  public async ValueTask DisposeAsync() => await StopAsync();
+
+  void StopTimer()
+  {
+    if (_timer is null)
+      return;
+
+    _timer.Elapsed -= OnTimerElapsed;
+    _timer.Dispose();
+    _timer = null;
   }
 
   async void OnTimerElapsed(object? sender, ElapsedEventArgs e)
   {
+    try
+    {
+      await SafeTimerTick();
+    }
+    catch (Exception ex)
+    {
+      // This callback is the one place an exception could still escape into the host, so swallow it
+      // and let the next tick retry.
+      Log.Error("BambuLab timer tick failed", ex);
+    }
+  }
+
+  async Task SafeTimerTick()
+  {
+    if (_stopped)
+      return;
+
     bool shouldReconnect = false;
     await _semaphore.WaitAsync();
     try
@@ -124,6 +166,9 @@ public sealed class BambuLabMachineProvider : IMachineProvider<BambuLabMachine>
 
   async Task Connect()
   {
+    if (_stopped)
+      return;
+
     await _semaphore.WaitAsync();
     try
     {
@@ -255,48 +300,67 @@ public sealed class BambuLabMachineProvider : IMachineProvider<BambuLabMachine>
           "FAILED" => MachineState.Idle,
           _ => MachineState.Idle,
         },
+        Temperatures = new()
+        {
+          {
+            BedHeaterIndex,
+            new MachineTemperatureStatus
+            {
+              HeaterIndex = BedHeaterIndex,
+              Actual = message.Print.BedTemperature,
+              Target = message.Print.BedTargetTemperature,
+            }
+          },
+          {
+            NozzleHeaterIndex,
+            new MachineTemperatureStatus
+            {
+              HeaterIndex = NozzleHeaterIndex,
+              Actual = message.Print.NozzleTemperature,
+              Target = message.Print.NozzleTargetTemperature,
+            }
+          },
+        },
       };
 
       if (status.State != MachineState.Idle)
       {
-        status.Progress = message.Print.Progress;
-        status.EstimatedTimeRemaining = message.Print.RemainingTime * MinutesToSeconds;
+        var progress = message.Print.Progress;
+        var estimatedTimeRemaining = message.Print.RemainingTime * MinutesToSeconds;
+        int elapsedJobTime;
 
-        if (status.Progress > 0 && status.Progress < 100)
+        if (progress > 0 && progress < 100)
         {
-          var total = (int)(status.EstimatedTimeRemaining / (1 - status.Progress / 100.0));
-          status.ElapsedJobTime = Math.Max(0, total - status.EstimatedTimeRemaining);
+          var total = (int)(estimatedTimeRemaining / (1 - progress / 100.0));
+          elapsedJobTime = Math.Max(0, total - estimatedTimeRemaining);
         }
         else
         {
-          status.ElapsedJobTime = 0;
+          elapsedJobTime = 0;
         }
+
+        status = status with
+        {
+          Progress = progress,
+          EstimatedTimeRemaining = estimatedTimeRemaining,
+          ElapsedJobTime = elapsedJobTime,
+        };
       }
 
-      status.Temperatures = new()
-      {
-        {
-          BedHeaterIndex,
-          new MachineTemperatureStatus
-          {
-            HeaterIndex = BedHeaterIndex,
-            Actual = message.Print.BedTemperature,
-            Target = message.Print.BedTargetTemperature,
-          }
-        },
-        {
-          NozzleHeaterIndex,
-          new MachineTemperatureStatus
-          {
-            HeaterIndex = NozzleHeaterIndex,
-            Actual = message.Print.NozzleTemperature,
-            Target = message.Print.NozzleTargetTemperature,
-          }
-        },
-      };
-
       _lastStatusUpdate = DateTime.UtcNow;
-      StatusUpdated?.Invoke(this, new MachineStatusEventArgs(status));
+
+      var sink = _sink;
+      if (sink is not null)
+      {
+        try
+        {
+          await sink.PublishAsync(status);
+        }
+        catch
+        {
+          // A failed publish must not break the MQTT handler; the next update re-emits.
+        }
+      }
     }
     catch (JsonException ex)
     {

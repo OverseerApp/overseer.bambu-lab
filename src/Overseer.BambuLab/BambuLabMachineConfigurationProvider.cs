@@ -3,9 +3,11 @@ using Overseer.Server.Integration.Machines;
 
 namespace Overseer.BambuLab;
 
-public class BambuLabMachineConfigurationProvider : IMachineConfigurationProvider<BambuLabMachine>
+public class BambuLabMachineConfigurationProvider : IMachineConfigurationProvider
 {
-  public Task<BambuLabMachine> Configure(Machine machine)
+  public string MachineType => "BambuLab";
+
+  public Task<Machine> ConfigureAsync(Machine machine, CancellationToken cancellationToken = default)
   {
     var updatedMachine = new BambuLabMachine(machine);
 
@@ -32,6 +34,6 @@ public class BambuLabMachineConfigurationProvider : IMachineConfigurationProvide
       new MachineTool(MachineToolType.Extruder, 0),
     ];
 
-    return Task.FromResult(updatedMachine);
+    return Task.FromResult<Machine>(updatedMachine);
   }
 }
