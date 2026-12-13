@@ -1,0 +1,16 @@
+{
+  "id": "overseer.bambulab",
+  "name": "Bambu Lab",
+  "author": "Overseer",
+  "description": "Bambu Lab integration for Overseer.",
+  "license": "AGPL-3.0",
+  "githubRepository": "https://github.com/OverseerApp/overseer.bambu-lab",
+  "version": "1.0.0",
+  "entry": "Overseer.BambuLab.dll",
+  "entryType": "Overseer.BambuLab.BambuLabPlugin",
+  "capabilities": "MachineProvider",
+  "contract": {
+    "min": "2.0.0",
+    "max": "2"
+  }
+}

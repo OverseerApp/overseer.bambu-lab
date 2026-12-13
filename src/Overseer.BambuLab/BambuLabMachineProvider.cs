@@ -2,17 +2,17 @@ using System.Buffers;
 using System.Text;
 using System.Text.Json;
 using System.Timers;
-using log4net;
 using MQTTnet;
 using Overseer.BambuLab.Models;
+using Overseer.Server.Integration;
 using Overseer.Server.Integration.Machines;
 using Timer = System.Timers.Timer;
 
 namespace Overseer.BambuLab;
 
-public sealed class BambuLabMachineProvider : IMachineProvider<BambuLabMachine>
+public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvider
 {
-  static readonly ILog Log = LogManager.GetLogger(typeof(BambuLabMachineProvider));
+  readonly IPluginLogger _log = log;
 
   const string MqttUsername = "bblp";
   const int MqttPort = 8883;
@@ -22,54 +22,150 @@ public sealed class BambuLabMachineProvider : IMachineProvider<BambuLabMachine>
   const int NozzleHeaterIndex = 1;
   const int MaxConnectionAttempts = 5;
 
-  public event EventHandler<MachineStatusEventArgs>? StatusUpdated;
-
   BambuLabMachine? _machine;
   IMqttClient? _mqttClient;
   Timer? _timer;
   DateTime? _lastStatusUpdate;
+  IMachineStatusSink? _sink;
+  volatile bool _stopped = true;
 
   readonly SemaphoreSlim _semaphore = new(1, 1);
+
+  // Serializes the whole reconnect operation (cleanup, backoff delay and connect) so overlapping
+  // timer ticks cannot reconnect independently and defeat the backoff.
+  readonly SemaphoreSlim _reconnectGate = new(1, 1);
+
+  // Cancelled as soon as shutdown is committed, so a reconnect sleeping on its backoff delay releases
+  // the gate promptly instead of making StopAsync wait out the retry window.
+  CancellationTokenSource? _lifetimeCts;
+
+  // Backoff delays observe this so stopping an offline printer does not have to wait out a retry delay.
+  CancellationToken LifetimeToken => _lifetimeCts?.Token ?? CancellationToken.None;
+
   volatile bool _isConnecting = false;
   int _connectionAttempts = 0;
   DateTime? _lastConnectionAttempt;
   readonly TimeSpan _backoffResetTime = TimeSpan.FromMinutes(5);
 
-  public Task PauseJob() => SendPrintCommand(new { sequence_id = DefaultSequenceId, command = "pause" });
+  public string MachineType => "BambuLab";
 
-  public Task ResumeJob() => SendPrintCommand(new { sequence_id = DefaultSequenceId, command = "resume" });
+  public ValueTask PauseJobAsync(CancellationToken cancellationToken = default) =>
+    new(SendPrintCommand(new { sequence_id = DefaultSequenceId, command = "pause" }));
 
-  public Task CancelJob() => SendPrintCommand(new { sequence_id = DefaultSequenceId, command = "stop" });
+  public ValueTask ResumeJobAsync(CancellationToken cancellationToken = default) =>
+    new(SendPrintCommand(new { sequence_id = DefaultSequenceId, command = "resume" }));
 
-  public void Start<TMachine>(int interval, TMachine machine)
-    where TMachine : Machine, new()
+  public ValueTask CancelJobAsync(CancellationToken cancellationToken = default) =>
+    new(SendPrintCommand(new { sequence_id = DefaultSequenceId, command = "stop" }));
+
+  public ValueTask StartAsync(Machine machine, int intervalMs, IMachineStatusSink sink, CancellationToken cancellationToken = default)
   {
+    ArgumentNullException.ThrowIfNull(machine);
+    ArgumentNullException.ThrowIfNull(sink);
+
     _machine = machine as BambuLabMachine ?? new BambuLabMachine(machine);
+    _sink = sink;
     _connectionAttempts = 0;
     _lastStatusUpdate = null;
     _lastConnectionAttempt = null;
     _isConnecting = false;
 
-    Task.Run(Connect);
+    // Cancel and dispose any previous session's source so a restart cannot leak it or let a stale
+    // backoff delay outlive the session that started it.
+    _lifetimeCts?.Cancel();
+    _lifetimeCts?.Dispose();
+    _lifetimeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
 
-    _timer?.Dispose();
-    _timer = new Timer(interval);
+    // Clear the stopped flag before connecting; Connect() returns immediately while it is set, which
+    // would otherwise delay the first connection until the timer fired.
+    _stopped = false;
+
+    StopTimer();
+    _timer = new Timer(intervalMs) { AutoReset = true };
     _timer.Elapsed += OnTimerElapsed;
-    _timer.AutoReset = true;
     _timer.Start();
+
+    // Start the initial connection through the same gate the reconnects use, so StopAsync can wait
+    // for it to finish instead of racing it and having it install a client after shutdown returned.
+    _ = Task.Run(async () =>
+    {
+      await _reconnectGate.WaitAsync();
+      try
+      {
+        if (_stopped)
+          return;
+
+        await Connect();
+      }
+      finally
+      {
+        _reconnectGate.Release();
+      }
+    });
+
+    return ValueTask.CompletedTask;
   }
 
-  public void Stop()
+  public async ValueTask StopAsync(CancellationToken cancellationToken = default)
   {
-    _timer?.Stop();
-    _timer?.Dispose();
-    _timer = null;
+    if (_stopped)
+      return;
 
-    Task.Run(async () => await DisconnectAndCleanup());
+    _stopped = true;
+    StopTimer();
+    _sink = null;
+
+    // Commit shutdown before waiting so a reconnect holding the gate abandons its backoff delay and
+    // releases it promptly, rather than making the wait last out the retry window.
+    _lifetimeCts?.Cancel();
+
+    // Wait for an in-flight connect before cleaning up, otherwise it can install a live client after
+    // this returns and a later stop would leave it running. The wait itself is not cancellable: once
+    // shutdown is committed the client must be disposed even if the caller's token fires.
+    await _reconnectGate.WaitAsync(CancellationToken.None);
+    try
+    {
+      await DisconnectAndCleanup();
+    }
+    finally
+    {
+      _reconnectGate.Release();
+      _lifetimeCts?.Dispose();
+      _lifetimeCts = null;
+    }
+  }
+
+  public async ValueTask DisposeAsync() => await StopAsync();
+
+  void StopTimer()
+  {
+    if (_timer is null)
+      return;
+
+    _timer.Elapsed -= OnTimerElapsed;
+    _timer.Dispose();
+    _timer = null;
   }
 
   async void OnTimerElapsed(object? sender, ElapsedEventArgs e)
   {
+    try
+    {
+      await SafeTimerTick();
+    }
+    catch (Exception ex)
+    {
+      // This callback is the one place an exception could still escape into the host, so swallow it
+      // and let the next tick retry.
+      _log.Error("BambuLab timer tick failed", ex);
+    }
+  }
+
+  async Task SafeTimerTick()
+  {
+    if (_stopped)
+      return;
+
     bool shouldReconnect = false;
     await _semaphore.WaitAsync();
     try
@@ -81,10 +177,26 @@ public sealed class BambuLabMachineProvider : IMachineProvider<BambuLabMachine>
       _semaphore.Release();
     }
 
-    if (shouldReconnect && !_isConnecting)
+    if (shouldReconnect)
     {
-      await DisconnectAndCleanup();
-      await ConnectWithBackoff();
+      // Hold the gate across cleanup, the backoff delay and the connect so a second tick cannot
+      // start a competing reconnect while this one is sleeping.
+      if (!await _reconnectGate.WaitAsync(0))
+        return;
+
+      try
+      {
+        if (_stopped)
+          return;
+
+        await DisconnectAndCleanup();
+        await ConnectWithBackoff();
+      }
+      finally
+      {
+        _reconnectGate.Release();
+      }
+
       return;
     }
 
@@ -111,7 +223,7 @@ public sealed class BambuLabMachineProvider : IMachineProvider<BambuLabMachine>
           }
           catch (Exception ex)
           {
-            Log.Warn("Failed to send pushall command", ex);
+            _log.Warn($"Failed to send pushall command: {ex.Message}");
           }
         });
       }
@@ -124,6 +236,9 @@ public sealed class BambuLabMachineProvider : IMachineProvider<BambuLabMachine>
 
   async Task Connect()
   {
+    if (_stopped)
+      return;
+
     await _semaphore.WaitAsync();
     try
     {
@@ -159,7 +274,7 @@ public sealed class BambuLabMachineProvider : IMachineProvider<BambuLabMachine>
       var result = await newClient.ConnectAsync(mqttClientOptions);
       if (result.ResultCode != MqttClientConnectResultCode.Success)
       {
-        Log.Error($"Failed to connect to MQTT server: {result.ResultCode}");
+        _log.Error($"Failed to connect to MQTT server: {result.ResultCode}");
         newClient?.Dispose();
         return;
       }
@@ -169,6 +284,15 @@ public sealed class BambuLabMachineProvider : IMachineProvider<BambuLabMachine>
       await _semaphore.WaitAsync();
       try
       {
+        // Stop may have run while this method was awaiting. Installing the client now would leave a
+        // live connection behind, because shutdown already completed and later stops return early.
+        if (_stopped)
+        {
+          _isConnecting = false;
+          newClient.Dispose();
+          return;
+        }
+
         _mqttClient = newClient;
         _connectionAttempts = 0;
       }
@@ -177,11 +301,11 @@ public sealed class BambuLabMachineProvider : IMachineProvider<BambuLabMachine>
         _semaphore.Release();
       }
 
-      Log.Info("Successfully connected to Bambu Lab printer");
+      _log.Info("Successfully connected to Bambu Lab printer");
     }
     catch (Exception ex)
     {
-      Log.Error("Error connecting to Bambu Lab printer", ex);
+      _log.Error("Error connecting to Bambu Lab printer", ex);
       newClient?.Dispose();
     }
     finally
@@ -198,18 +322,36 @@ public sealed class BambuLabMachineProvider : IMachineProvider<BambuLabMachine>
     }
   }
 
+  // Sleeps for the backoff period but returns early if the provider stops. Callers hold the reconnect
+  // gate, so an uninterruptible sleep here would stall StopAsync for the whole delay.
+  async Task<bool> DelayUntilStopped(TimeSpan delay)
+  {
+    try
+    {
+      await Task.Delay(delay, LifetimeToken);
+      return true;
+    }
+    catch (OperationCanceledException)
+    {
+      return false;
+    }
+  }
+
   async Task ConnectWithBackoff()
   {
+    // Callers hold _reconnectGate, so the attempt counter and the backoff delay are exclusive.
     if (_lastConnectionAttempt.HasValue && DateTime.UtcNow - _lastConnectionAttempt.Value > _backoffResetTime)
     {
-      Log.Info("Resetting connection attempts after backoff period");
+      _log.Info("Resetting connection attempts after backoff period");
       _connectionAttempts = 0;
     }
 
     if (_connectionAttempts >= MaxConnectionAttempts)
     {
-      Log.Warn($"Max connection attempts ({MaxConnectionAttempts}) reached. Waiting before retry.");
-      await Task.Delay(TimeSpan.FromMinutes(2));
+      _log.Warn($"Max connection attempts ({MaxConnectionAttempts}) reached. Waiting before retry.");
+      if (!await DelayUntilStopped(TimeSpan.FromMinutes(2)))
+        return;
+
       _connectionAttempts = 0;
       await Connect();
       return;
@@ -218,8 +360,9 @@ public sealed class BambuLabMachineProvider : IMachineProvider<BambuLabMachine>
     var delay = Math.Min(1000 * Math.Pow(2, _connectionAttempts), 30000);
     if (_connectionAttempts > 0)
     {
-      Log.Info($"Waiting {delay}ms before connection attempt {_connectionAttempts + 1}");
-      await Task.Delay(TimeSpan.FromMilliseconds(delay));
+      _log.Info($"Waiting {delay}ms before connection attempt {_connectionAttempts + 1}");
+      if (!await DelayUntilStopped(TimeSpan.FromMilliseconds(delay)))
+        return;
     }
 
     _connectionAttempts++;
@@ -228,7 +371,7 @@ public sealed class BambuLabMachineProvider : IMachineProvider<BambuLabMachine>
 
   Task OnDisconnected(MqttClientDisconnectedEventArgs args)
   {
-    Log.Warn($"MQTT client disconnected: {args.Reason}");
+    _log.Warn($"MQTT client disconnected: {args.Reason}");
     return Task.CompletedTask;
   }
 
@@ -255,56 +398,75 @@ public sealed class BambuLabMachineProvider : IMachineProvider<BambuLabMachine>
           "FAILED" => MachineState.Idle,
           _ => MachineState.Idle,
         },
+        Temperatures = new()
+        {
+          {
+            BedHeaterIndex,
+            new MachineTemperatureStatus
+            {
+              HeaterIndex = BedHeaterIndex,
+              Actual = message.Print.BedTemperature,
+              Target = message.Print.BedTargetTemperature,
+            }
+          },
+          {
+            NozzleHeaterIndex,
+            new MachineTemperatureStatus
+            {
+              HeaterIndex = NozzleHeaterIndex,
+              Actual = message.Print.NozzleTemperature,
+              Target = message.Print.NozzleTargetTemperature,
+            }
+          },
+        },
       };
 
       if (status.State != MachineState.Idle)
       {
-        status.Progress = message.Print.Progress;
-        status.EstimatedTimeRemaining = message.Print.RemainingTime * MinutesToSeconds;
+        var progress = message.Print.Progress;
+        var estimatedTimeRemaining = message.Print.RemainingTime * MinutesToSeconds;
+        int elapsedJobTime;
 
-        if (status.Progress > 0 && status.Progress < 100)
+        if (progress > 0 && progress < 100)
         {
-          var total = (int)(status.EstimatedTimeRemaining / (1 - status.Progress / 100.0));
-          status.ElapsedJobTime = Math.Max(0, total - status.EstimatedTimeRemaining);
+          var total = (int)(estimatedTimeRemaining / (1 - progress / 100.0));
+          elapsedJobTime = Math.Max(0, total - estimatedTimeRemaining);
         }
         else
         {
-          status.ElapsedJobTime = 0;
+          elapsedJobTime = 0;
         }
+
+        status = status with
+        {
+          Progress = progress,
+          EstimatedTimeRemaining = estimatedTimeRemaining,
+          ElapsedJobTime = elapsedJobTime,
+        };
       }
 
-      status.Temperatures = new()
-      {
-        {
-          BedHeaterIndex,
-          new MachineTemperatureStatus
-          {
-            HeaterIndex = BedHeaterIndex,
-            Actual = message.Print.BedTemperature,
-            Target = message.Print.BedTargetTemperature,
-          }
-        },
-        {
-          NozzleHeaterIndex,
-          new MachineTemperatureStatus
-          {
-            HeaterIndex = NozzleHeaterIndex,
-            Actual = message.Print.NozzleTemperature,
-            Target = message.Print.NozzleTargetTemperature,
-          }
-        },
-      };
-
       _lastStatusUpdate = DateTime.UtcNow;
-      StatusUpdated?.Invoke(this, new MachineStatusEventArgs(status));
+
+      var sink = _sink;
+      if (sink is not null)
+      {
+        try
+        {
+          await sink.PublishAsync(status);
+        }
+        catch
+        {
+          // A failed publish must not break the MQTT handler; the next update re-emits.
+        }
+      }
     }
     catch (JsonException ex)
     {
-      Log.Warn("Failed to deserialize MQTT message", ex);
+      _log.Warn($"Failed to deserialize MQTT message: {ex.Message}");
     }
     catch (Exception ex)
     {
-      Log.Error("Error processing MQTT message", ex);
+      _log.Error("Error processing MQTT message", ex);
     }
   }
 
@@ -335,7 +497,7 @@ public sealed class BambuLabMachineProvider : IMachineProvider<BambuLabMachine>
     }
     catch (Exception ex)
     {
-      Log.Warn("Failed to send print command", ex);
+      _log.Warn($"Failed to send print command: {ex.Message}");
     }
   }
 
@@ -364,7 +526,7 @@ public sealed class BambuLabMachineProvider : IMachineProvider<BambuLabMachine>
       }
       catch (Exception ex)
       {
-        Log.Warn("Error during MQTT disconnect", ex);
+        _log.Warn($"Error during MQTT disconnect: {ex.Message}");
       }
       finally
       {
@@ -374,7 +536,7 @@ public sealed class BambuLabMachineProvider : IMachineProvider<BambuLabMachine>
         }
         catch (Exception ex)
         {
-          Log.Warn("Error disposing MQTT client", ex);
+          _log.Warn($"Error disposing MQTT client: {ex.Message}");
         }
       }
     }
