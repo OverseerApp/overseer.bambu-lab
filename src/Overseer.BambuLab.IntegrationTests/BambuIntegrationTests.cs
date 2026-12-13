@@ -50,7 +50,7 @@ public class BambuIntegrationTests
   {
     // Setup: Bambu Lab printer should be connected but not printing.
     var machine = CreateMachine();
-    await using var provider = new BambuLabMachineProvider();
+    await using var provider = new BambuLabMachineProvider(NullPluginLogger.Instance);
 
     var status = await GetStatusAsync(provider, machine);
 
@@ -62,7 +62,7 @@ public class BambuIntegrationTests
   {
     // Setup: Bambu Lab printer should be actively printing a job.
     var machine = CreateMachine();
-    await using var provider = new BambuLabMachineProvider();
+    await using var provider = new BambuLabMachineProvider(NullPluginLogger.Instance);
 
     var status = await GetStatusAsync(provider, machine);
 

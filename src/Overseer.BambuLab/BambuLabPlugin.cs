@@ -29,7 +29,7 @@ public sealed class BambuLabPlugin : IOverseerPlugin
   public IReadOnlyList<MachineTypeDescriptor> GetMachineTypes() => MachineTypeDescriptorBuilder.FromAssembly(GetType().Assembly);
 
   public IMachineProvider? CreateProvider(string machineType) =>
-    machineType == "BambuLab" ? new BambuLabMachineProvider() : null;
+    machineType == "BambuLab" ? new BambuLabMachineProvider(_context.Logs) : null;
 
   public IMachineConfigurationProvider? CreateConfigurationProvider(string machineType) =>
     machineType == "BambuLab" ? new BambuLabMachineConfigurationProvider() : null;

@@ -2,17 +2,17 @@ using System.Buffers;
 using System.Text;
 using System.Text.Json;
 using System.Timers;
-using log4net;
 using MQTTnet;
 using Overseer.BambuLab.Models;
+using Overseer.Server.Integration;
 using Overseer.Server.Integration.Machines;
 using Timer = System.Timers.Timer;
 
 namespace Overseer.BambuLab;
 
-public sealed class BambuLabMachineProvider : IMachineProvider
+public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvider
 {
-  static readonly ILog Log = LogManager.GetLogger(typeof(BambuLabMachineProvider));
+  readonly IPluginLogger _log = log;
 
   const string MqttUsername = "bblp";
   const int MqttPort = 8883;
@@ -103,7 +103,7 @@ public sealed class BambuLabMachineProvider : IMachineProvider
     {
       // This callback is the one place an exception could still escape into the host, so swallow it
       // and let the next tick retry.
-      Log.Error("BambuLab timer tick failed", ex);
+      _log.Error("BambuLab timer tick failed", ex);
     }
   }
 
@@ -153,7 +153,7 @@ public sealed class BambuLabMachineProvider : IMachineProvider
           }
           catch (Exception ex)
           {
-            Log.Warn("Failed to send pushall command", ex);
+            _log.Warn($"Failed to send pushall command: {ex.Message}");
           }
         });
       }
@@ -204,7 +204,7 @@ public sealed class BambuLabMachineProvider : IMachineProvider
       var result = await newClient.ConnectAsync(mqttClientOptions);
       if (result.ResultCode != MqttClientConnectResultCode.Success)
       {
-        Log.Error($"Failed to connect to MQTT server: {result.ResultCode}");
+        _log.Error($"Failed to connect to MQTT server: {result.ResultCode}");
         newClient?.Dispose();
         return;
       }
@@ -222,11 +222,11 @@ public sealed class BambuLabMachineProvider : IMachineProvider
         _semaphore.Release();
       }
 
-      Log.Info("Successfully connected to Bambu Lab printer");
+      _log.Info("Successfully connected to Bambu Lab printer");
     }
     catch (Exception ex)
     {
-      Log.Error("Error connecting to Bambu Lab printer", ex);
+      _log.Error("Error connecting to Bambu Lab printer", ex);
       newClient?.Dispose();
     }
     finally
@@ -247,13 +247,13 @@ public sealed class BambuLabMachineProvider : IMachineProvider
   {
     if (_lastConnectionAttempt.HasValue && DateTime.UtcNow - _lastConnectionAttempt.Value > _backoffResetTime)
     {
-      Log.Info("Resetting connection attempts after backoff period");
+      _log.Info("Resetting connection attempts after backoff period");
       _connectionAttempts = 0;
     }
 
     if (_connectionAttempts >= MaxConnectionAttempts)
     {
-      Log.Warn($"Max connection attempts ({MaxConnectionAttempts}) reached. Waiting before retry.");
+      _log.Warn($"Max connection attempts ({MaxConnectionAttempts}) reached. Waiting before retry.");
       await Task.Delay(TimeSpan.FromMinutes(2));
       _connectionAttempts = 0;
       await Connect();
@@ -263,7 +263,7 @@ public sealed class BambuLabMachineProvider : IMachineProvider
     var delay = Math.Min(1000 * Math.Pow(2, _connectionAttempts), 30000);
     if (_connectionAttempts > 0)
     {
-      Log.Info($"Waiting {delay}ms before connection attempt {_connectionAttempts + 1}");
+      _log.Info($"Waiting {delay}ms before connection attempt {_connectionAttempts + 1}");
       await Task.Delay(TimeSpan.FromMilliseconds(delay));
     }
 
@@ -273,7 +273,7 @@ public sealed class BambuLabMachineProvider : IMachineProvider
 
   Task OnDisconnected(MqttClientDisconnectedEventArgs args)
   {
-    Log.Warn($"MQTT client disconnected: {args.Reason}");
+    _log.Warn($"MQTT client disconnected: {args.Reason}");
     return Task.CompletedTask;
   }
 
@@ -364,11 +364,11 @@ public sealed class BambuLabMachineProvider : IMachineProvider
     }
     catch (JsonException ex)
     {
-      Log.Warn("Failed to deserialize MQTT message", ex);
+      _log.Warn($"Failed to deserialize MQTT message: {ex.Message}");
     }
     catch (Exception ex)
     {
-      Log.Error("Error processing MQTT message", ex);
+      _log.Error("Error processing MQTT message", ex);
     }
   }
 
@@ -399,7 +399,7 @@ public sealed class BambuLabMachineProvider : IMachineProvider
     }
     catch (Exception ex)
     {
-      Log.Warn("Failed to send print command", ex);
+      _log.Warn($"Failed to send print command: {ex.Message}");
     }
   }
 
@@ -428,7 +428,7 @@ public sealed class BambuLabMachineProvider : IMachineProvider
       }
       catch (Exception ex)
       {
-        Log.Warn("Error during MQTT disconnect", ex);
+        _log.Warn($"Error during MQTT disconnect: {ex.Message}");
       }
       finally
       {
@@ -438,7 +438,7 @@ public sealed class BambuLabMachineProvider : IMachineProvider
         }
         catch (Exception ex)
         {
-          Log.Warn("Error disposing MQTT client", ex);
+          _log.Warn($"Error disposing MQTT client: {ex.Message}");
         }
       }
     }
