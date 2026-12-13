@@ -30,6 +30,11 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
   volatile bool _stopped = true;
 
   readonly SemaphoreSlim _semaphore = new(1, 1);
+
+  // Serializes the whole reconnect operation (cleanup, backoff delay and connect) so overlapping
+  // timer ticks cannot reconnect independently and defeat the backoff.
+  readonly SemaphoreSlim _reconnectGate = new(1, 1);
+
   volatile bool _isConnecting = false;
   int _connectionAttempts = 0;
   DateTime? _lastConnectionAttempt;
@@ -58,6 +63,9 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     _lastConnectionAttempt = null;
     _isConnecting = false;
 
+    // Clear the stopped flag before connecting; Connect() returns immediately while it is set, which
+    // would otherwise delay the first connection until the timer fired.
+    _stopped = false;
     _ = Connect();
 
     StopTimer();
@@ -65,7 +73,6 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     _timer.Elapsed += OnTimerElapsed;
     _timer.Start();
 
-    _stopped = false;
     return ValueTask.CompletedTask;
   }
 
@@ -78,7 +85,17 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     StopTimer();
     _sink = null;
 
-    await DisconnectAndCleanup();
+    // Wait for an in-flight connect before cleaning up, otherwise it can install a live client after
+    // this returns and a later stop would leave it running.
+    await _reconnectGate.WaitAsync(cancellationToken);
+    try
+    {
+      await DisconnectAndCleanup();
+    }
+    finally
+    {
+      _reconnectGate.Release();
+    }
   }
 
   public async ValueTask DisposeAsync() => await StopAsync();
@@ -123,10 +140,26 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
       _semaphore.Release();
     }
 
-    if (shouldReconnect && !_isConnecting)
+    if (shouldReconnect)
     {
-      await DisconnectAndCleanup();
-      await ConnectWithBackoff();
+      // Hold the gate across cleanup, the backoff delay and the connect so a second tick cannot
+      // start a competing reconnect while this one is sleeping.
+      if (!await _reconnectGate.WaitAsync(0))
+        return;
+
+      try
+      {
+        if (_stopped)
+          return;
+
+        await DisconnectAndCleanup();
+        await ConnectWithBackoff();
+      }
+      finally
+      {
+        _reconnectGate.Release();
+      }
+
       return;
     }
 
@@ -214,6 +247,15 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
       await _semaphore.WaitAsync();
       try
       {
+        // Stop may have run while this method was awaiting. Installing the client now would leave a
+        // live connection behind, because shutdown already completed and later stops return early.
+        if (_stopped)
+        {
+          _isConnecting = false;
+          newClient.Dispose();
+          return;
+        }
+
         _mqttClient = newClient;
         _connectionAttempts = 0;
       }
@@ -245,6 +287,7 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
 
   async Task ConnectWithBackoff()
   {
+    // Callers hold _reconnectGate, so the attempt counter and the backoff delay are exclusive.
     if (_lastConnectionAttempt.HasValue && DateTime.UtcNow - _lastConnectionAttempt.Value > _backoffResetTime)
     {
       _log.Info("Resetting connection attempts after backoff period");

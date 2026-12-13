@@ -45,7 +45,7 @@ public class BambuIntegrationTests
     }
   }
 
-  [Fact]
+  [StateScenarioFact("idle")]
   public async Task TestIdleState()
   {
     // Setup: Bambu Lab printer should be connected but not printing.
@@ -57,7 +57,7 @@ public class BambuIntegrationTests
     Assert.Equal(MachineState.Idle, status.State);
   }
 
-  [Fact]
+  [StateScenarioFact("printing")]
   public async Task TestPrintingState()
   {
     // Setup: Bambu Lab printer should be actively printing a job.
