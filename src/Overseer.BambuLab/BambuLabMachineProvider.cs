@@ -35,6 +35,13 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
   // timer ticks cannot reconnect independently and defeat the backoff.
   readonly SemaphoreSlim _reconnectGate = new(1, 1);
 
+  // Cancelled as soon as shutdown is committed, so a reconnect sleeping on its backoff delay releases
+  // the gate promptly instead of making StopAsync wait out the retry window.
+  CancellationTokenSource? _lifetimeCts;
+
+  // Backoff delays observe this so stopping an offline printer does not have to wait out a retry delay.
+  CancellationToken LifetimeToken => _lifetimeCts?.Token ?? CancellationToken.None;
+
   volatile bool _isConnecting = false;
   int _connectionAttempts = 0;
   DateTime? _lastConnectionAttempt;
@@ -63,15 +70,38 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     _lastConnectionAttempt = null;
     _isConnecting = false;
 
+    // Cancel and dispose any previous session's source so a restart cannot leak it or let a stale
+    // backoff delay outlive the session that started it.
+    _lifetimeCts?.Cancel();
+    _lifetimeCts?.Dispose();
+    _lifetimeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
     // Clear the stopped flag before connecting; Connect() returns immediately while it is set, which
     // would otherwise delay the first connection until the timer fired.
     _stopped = false;
-    _ = Connect();
 
     StopTimer();
     _timer = new Timer(intervalMs) { AutoReset = true };
     _timer.Elapsed += OnTimerElapsed;
     _timer.Start();
+
+    // Start the initial connection through the same gate the reconnects use, so StopAsync can wait
+    // for it to finish instead of racing it and having it install a client after shutdown returned.
+    _ = Task.Run(async () =>
+    {
+      await _reconnectGate.WaitAsync();
+      try
+      {
+        if (_stopped)
+          return;
+
+        await Connect();
+      }
+      finally
+      {
+        _reconnectGate.Release();
+      }
+    });
 
     return ValueTask.CompletedTask;
   }
@@ -85,9 +115,14 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     StopTimer();
     _sink = null;
 
+    // Commit shutdown before waiting so a reconnect holding the gate abandons its backoff delay and
+    // releases it promptly, rather than making the wait last out the retry window.
+    _lifetimeCts?.Cancel();
+
     // Wait for an in-flight connect before cleaning up, otherwise it can install a live client after
-    // this returns and a later stop would leave it running.
-    await _reconnectGate.WaitAsync(cancellationToken);
+    // this returns and a later stop would leave it running. The wait itself is not cancellable: once
+    // shutdown is committed the client must be disposed even if the caller's token fires.
+    await _reconnectGate.WaitAsync(CancellationToken.None);
     try
     {
       await DisconnectAndCleanup();
@@ -95,6 +130,8 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     finally
     {
       _reconnectGate.Release();
+      _lifetimeCts?.Dispose();
+      _lifetimeCts = null;
     }
   }
 
@@ -285,6 +322,21 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     }
   }
 
+  // Sleeps for the backoff period but returns early if the provider stops. Callers hold the reconnect
+  // gate, so an uninterruptible sleep here would stall StopAsync for the whole delay.
+  async Task<bool> DelayUntilStopped(TimeSpan delay)
+  {
+    try
+    {
+      await Task.Delay(delay, LifetimeToken);
+      return true;
+    }
+    catch (OperationCanceledException)
+    {
+      return false;
+    }
+  }
+
   async Task ConnectWithBackoff()
   {
     // Callers hold _reconnectGate, so the attempt counter and the backoff delay are exclusive.
@@ -297,7 +349,9 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     if (_connectionAttempts >= MaxConnectionAttempts)
     {
       _log.Warn($"Max connection attempts ({MaxConnectionAttempts}) reached. Waiting before retry.");
-      await Task.Delay(TimeSpan.FromMinutes(2));
+      if (!await DelayUntilStopped(TimeSpan.FromMinutes(2)))
+        return;
+
       _connectionAttempts = 0;
       await Connect();
       return;
@@ -307,7 +361,8 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     if (_connectionAttempts > 0)
     {
       _log.Info($"Waiting {delay}ms before connection attempt {_connectionAttempts + 1}");
-      await Task.Delay(TimeSpan.FromMilliseconds(delay));
+      if (!await DelayUntilStopped(TimeSpan.FromMilliseconds(delay)))
+        return;
     }
 
     _connectionAttempts++;
