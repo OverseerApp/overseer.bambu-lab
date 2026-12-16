@@ -234,9 +234,23 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
       return;
     }
 
-    // Since updates are pushed via MQTT, only request a full update if none have arrived within the interval
-    if (_lastStatusUpdate.HasValue && DateTime.UtcNow.Subtract(_lastStatusUpdate.Value).TotalMilliseconds < (_timer?.Interval ?? 0))
+    // Since updates are pushed via MQTT, only act once none have arrived within the interval.
+    var intervalMs = _timer?.Interval ?? 0;
+    if (_lastStatusUpdate.HasValue && DateTime.UtcNow.Subtract(_lastStatusUpdate.Value).TotalMilliseconds < intervalMs)
       return;
+
+    // Quiet for a full interval while connected: re-emit the last status so the host keeps seeing the
+    // machine as online even when the printer's next push is byte-identical. PublishAsync would suppress
+    // an unchanged snapshot, so the keep-alive goes through RefreshAsync, matching the other providers.
+    // A machine that is genuinely idle must stay online; only a real disconnect moves it to Offline.
+    if (_publisher is { } publisher
+      && publisher.LastPublished is { State: not MachineState.Offline }
+      && _mqttClient is { IsConnected: true })
+    {
+      await publisher.RefreshAsync(LifetimeToken);
+      // Count the re-emit as an update so the heartbeat fires once per interval rather than every tick.
+      _lastStatusUpdate = DateTime.UtcNow;
+    }
 
     await _semaphore.WaitAsync();
     try
