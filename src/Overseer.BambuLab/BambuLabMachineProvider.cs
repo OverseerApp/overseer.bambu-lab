@@ -26,8 +26,12 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
   IMqttClient? _mqttClient;
   Timer? _timer;
   DateTime? _lastStatusUpdate;
-  MachineStatus? _lastStatus;
-  readonly Lock _statusLock = new();
+
+  // Owns deduplication, delivery order, and retry for every status this provider emits. Publishing
+  // straight to the sink from both OnMessage and the disconnect path could not be made safe with
+  // _statusLock: a lock cannot span the await on the sink, so a slow publication resumed after a newer
+  // one and wrote Offline over a live status, suppressing the next disconnect notification.
+  MachineStatusPublisher? _publisher;
   IMachineStatusSink? _sink;
   volatile bool _stopped = true;
 
@@ -72,10 +76,6 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     _sink = sink;
     _connectionAttempts = 0;
     _lastStatusUpdate = null;
-    lock (_statusLock)
-    {
-      _lastStatus = null;
-    }
     _lastConnectionAttempt = null;
     _isConnecting = false;
 
@@ -84,6 +84,11 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     _lifetimeCts?.Cancel();
     _lifetimeCts?.Dispose();
     _lifetimeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+
+    // Fresh publisher per session so a restart does not suppress its first status as a duplicate of the
+    // previous session's last one. It resolves _sink lazily and yields null once stopped, so a
+    // publication racing teardown is dropped instead of reaching a retired sink.
+    _publisher = new MachineStatusPublisher(() => _stopped ? null : _sink, machine.Id, _log);
 
     // Clear the stopped flag before connecting; Connect() returns immediately while it is set, which
     // would otherwise delay the first connection until the timer fired.
@@ -120,11 +125,25 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
 
     _stopped = true;
     StopTimer();
-    _sink = null;
 
     // Commit shutdown before waiting so a reconnect holding the gate abandons its backoff delay and
     // releases it promptly, rather than making the wait last out the retry window.
     _lifetimeCts?.Cancel();
+
+    // Let in-flight publications unwind before dropping the sink. Bounded, because a sink that ignores
+    // cancellation must not be able to stall a monitoring restart.
+    if (_publisher is not null)
+    {
+      using var drainTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+      try
+      {
+        await _publisher.DrainAsync(drainTimeout.Token);
+      }
+      catch (OperationCanceledException)
+      {
+        _log.Warn("Timed out waiting for Bambu Lab status publications to finish");
+      }
+    }
 
     // Wait for an in-flight connect before cleaning up, otherwise it can install a live client after
     // this returns and a later stop would leave it running. The wait itself is not cancellable: once
@@ -139,6 +158,8 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
       _reconnectGate.Release();
       _lifetimeCts?.Dispose();
       _lifetimeCts = null;
+      _publisher = null;
+      _sink = null;
     }
   }
 
@@ -183,6 +204,12 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     {
       _semaphore.Release();
     }
+
+    // Retry a status the sink never accepted. While disconnected this is the only thing that will ever
+    // deliver it: no new status is produced, so a failed Offline would otherwise leave the host showing
+    // the printer as online for the whole outage.
+    if (_publisher is { NeedsRetry: true } retryPublisher)
+      await retryPublisher.RepublishAsync(LifetimeToken);
 
     if (shouldReconnect)
     {
@@ -393,32 +420,25 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
 
   async Task PublishOfflineAsync()
   {
-    if (_machine is null || _stopped)
+    var publisher = _publisher;
+    if (_machine is null || _stopped || publisher is null)
       return;
 
-    var offline = new MachineStatus { MachineId = _machine.Id, State = MachineState.Offline };
-    lock (_statusLock)
+    // Drain first: a status captured before the disconnect may still be in flight, and delivering it
+    // after Offline would leave the host showing a disconnected printer as live. Bounded, because this
+    // runs on the MQTT disconnect callback and a stuck sink must not wedge it.
+    using (var drainTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(2)))
     {
-      if (_lastStatus is not null && _lastStatus.Equals(offline))
-        return;
-    }
-
-    var sink = _sink;
-    if (sink is null)
-      return;
-
-    try
-    {
-      await sink.PublishAsync(offline);
-      lock (_statusLock)
+      try
       {
-        _lastStatus = offline;
+        await publisher.DrainAsync(drainTimeout.Token);
+      }
+      catch (OperationCanceledException)
+      {
       }
     }
-    catch
-    {
-      // A failed publish will be retried on the next reconnect failure.
-    }
+
+    await publisher.PublishOfflineAsync(LifetimeToken);
   }
 
   async Task OnMessage(MqttApplicationMessageReceivedEventArgs args)
@@ -493,27 +513,20 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
 
       _lastStatusUpdate = DateTime.UtcNow;
 
-      lock (_statusLock)
-      {
-        if (_lastStatus is not null && _lastStatus.Equals(status))
-          return;
-      }
+      var publisher = _publisher;
+      if (publisher is null)
+        return;
 
-      var sink = _sink;
-      if (sink is not null)
+      try
       {
-        try
-        {
-          await sink.PublishAsync(status);
-          lock (_statusLock)
-          {
-            _lastStatus = status;
-          }
-        }
-        catch
-        {
-          // A failed publish must not break the MQTT handler; the next update re-emits.
-        }
+        // Lifetime token, not the connection's: a sink applying backpressure must be releasable by
+        // StopAsync, and a token cancelled only on disconnect would let this await outlive shutdown.
+        await publisher.PublishAsync(status, LifetimeToken);
+      }
+      catch (Exception ex)
+      {
+        // A failed publish must not break the MQTT handler; the timer retries it.
+        _log.Warn($"Failed to publish Bambu Lab status: {ex.Message}");
       }
     }
     catch (JsonException ex)
