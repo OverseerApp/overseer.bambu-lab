@@ -26,6 +26,8 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
   IMqttClient? _mqttClient;
   Timer? _timer;
   DateTime? _lastStatusUpdate;
+  MachineStatus? _lastStatus;
+  readonly Lock _statusLock = new();
   IMachineStatusSink? _sink;
   volatile bool _stopped = true;
 
@@ -50,23 +52,30 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
   public string MachineType => "BambuLab";
 
   public ValueTask PauseJobAsync(CancellationToken cancellationToken = default) =>
-    new(SendPrintCommand(new { sequence_id = DefaultSequenceId, command = "pause" }));
+    new(SendPrintCommand(new { sequence_id = DefaultSequenceId, command = "pause" }, cancellationToken));
 
   public ValueTask ResumeJobAsync(CancellationToken cancellationToken = default) =>
-    new(SendPrintCommand(new { sequence_id = DefaultSequenceId, command = "resume" }));
+    new(SendPrintCommand(new { sequence_id = DefaultSequenceId, command = "resume" }, cancellationToken));
 
   public ValueTask CancelJobAsync(CancellationToken cancellationToken = default) =>
-    new(SendPrintCommand(new { sequence_id = DefaultSequenceId, command = "stop" }));
+    new(SendPrintCommand(new { sequence_id = DefaultSequenceId, command = "stop" }, cancellationToken));
 
-  public ValueTask StartAsync(Machine machine, int intervalMs, IMachineStatusSink sink, CancellationToken cancellationToken = default)
+  public async ValueTask StartAsync(Machine machine, int intervalMs, IMachineStatusSink sink, CancellationToken cancellationToken = default)
   {
     ArgumentNullException.ThrowIfNull(machine);
     ArgumentNullException.ThrowIfNull(sink);
+
+    await StopAsync(cancellationToken);
+    cancellationToken.ThrowIfCancellationRequested();
 
     _machine = machine as BambuLabMachine ?? new BambuLabMachine(machine);
     _sink = sink;
     _connectionAttempts = 0;
     _lastStatusUpdate = null;
+    lock (_statusLock)
+    {
+      _lastStatus = null;
+    }
     _lastConnectionAttempt = null;
     _isConnecting = false;
 
@@ -102,8 +111,6 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
         _reconnectGate.Release();
       }
     });
-
-    return ValueTask.CompletedTask;
   }
 
   public async ValueTask StopAsync(CancellationToken cancellationToken = default)
@@ -276,6 +283,7 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
       {
         _log.Error($"Failed to connect to MQTT server: {result.ResultCode}");
         newClient?.Dispose();
+        await PublishOfflineAsync();
         return;
       }
 
@@ -305,7 +313,12 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     }
     catch (Exception ex)
     {
-      _log.Error("Error connecting to Bambu Lab printer", ex);
+      if (!_stopped)
+      {
+        _log.Error("Error connecting to Bambu Lab printer", ex);
+        await PublishOfflineAsync();
+      }
+
       newClient?.Dispose();
     }
     finally
@@ -369,10 +382,43 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     await Connect();
   }
 
-  Task OnDisconnected(MqttClientDisconnectedEventArgs args)
+  async Task OnDisconnected(MqttClientDisconnectedEventArgs args)
   {
-    _log.Warn($"MQTT client disconnected: {args.Reason}");
-    return Task.CompletedTask;
+    if (!_stopped)
+    {
+      _log.Warn($"MQTT client disconnected: {args.Reason}");
+      await PublishOfflineAsync();
+    }
+  }
+
+  async Task PublishOfflineAsync()
+  {
+    if (_machine is null || _stopped)
+      return;
+
+    var offline = new MachineStatus { MachineId = _machine.Id, State = MachineState.Offline };
+    lock (_statusLock)
+    {
+      if (_lastStatus is not null && _lastStatus.Equals(offline))
+        return;
+    }
+
+    var sink = _sink;
+    if (sink is null)
+      return;
+
+    try
+    {
+      await sink.PublishAsync(offline);
+      lock (_statusLock)
+      {
+        _lastStatus = offline;
+      }
+    }
+    catch
+    {
+      // A failed publish will be retried on the next reconnect failure.
+    }
   }
 
   async Task OnMessage(MqttApplicationMessageReceivedEventArgs args)
@@ -447,12 +493,22 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
 
       _lastStatusUpdate = DateTime.UtcNow;
 
+      lock (_statusLock)
+      {
+        if (_lastStatus is not null && _lastStatus.Equals(status))
+          return;
+      }
+
       var sink = _sink;
       if (sink is not null)
       {
         try
         {
           await sink.PublishAsync(status);
+          lock (_statusLock)
+          {
+            _lastStatus = status;
+          }
         }
         catch
         {
@@ -470,10 +526,10 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     }
   }
 
-  async Task SendPrintCommand(object command)
+  async Task SendPrintCommand(object command, CancellationToken cancellationToken = default)
   {
     IMqttClient? client;
-    await _semaphore.WaitAsync();
+    await _semaphore.WaitAsync(cancellationToken);
     try
     {
       client = _mqttClient;
@@ -484,7 +540,7 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     }
 
     if (client == null || !client.IsConnected)
-      return;
+      throw new InvalidOperationException($"{MachineType} is not connected; print command was not sent.");
 
     try
     {
@@ -492,12 +548,18 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
         new MqttApplicationMessageBuilder()
           .WithTopic($"device/{_machine!.Serial}/request")
           .WithPayload(JsonSerializer.SerializeToUtf8Bytes(new { print = command }))
-          .Build()
+          .Build(),
+        cancellationToken
       );
+    }
+    catch (OperationCanceledException)
+    {
+      throw;
     }
     catch (Exception ex)
     {
       _log.Warn($"Failed to send print command: {ex.Message}");
+      throw new InvalidOperationException($"Failed to send print command to {MachineType}.", ex);
     }
   }
 
