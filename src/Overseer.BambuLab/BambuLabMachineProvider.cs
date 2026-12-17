@@ -25,7 +25,6 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
   BambuLabMachine? _machine;
   IMqttClient? _mqttClient;
   Timer? _timer;
-  DateTime? _lastStatusUpdate;
 
   // Owns deduplication, delivery order, and retry for every status this provider emits. Publishing
   // straight to the sink from both OnMessage and the disconnect path could not be made safe with
@@ -75,7 +74,6 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     _machine = machine as BambuLabMachine ?? new BambuLabMachine(machine);
     _sink = sink;
     _connectionAttempts = 0;
-    _lastStatusUpdate = null;
     _lastConnectionAttempt = null;
     _isConnecting = false;
 
@@ -86,9 +84,12 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     _lifetimeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
 
     // Fresh publisher per session so a restart does not suppress its first status as a duplicate of the
-    // previous session's last one. It resolves _sink lazily and yields null once stopped, so a
-    // publication racing teardown is dropped instead of reaching a retired sink.
-    _publisher = new MachineStatusPublisher(() => _stopped ? null : _sink, machine.Id, _log);
+    // previous session's last one. The lazy selector drops a publication racing teardown, but on its own
+    // it cannot retire this publisher: StartAsync overwrites _sink and clears _stopped, so a callback
+    // dispatched before StopAsync would resolve the *new* session's sink. The session token makes this
+    // publisher permanently dead once its session is cancelled, and the generation lets a disconnect
+    // callback tell that its connection has already been replaced.
+    _publisher = new MachineStatusPublisher(() => _stopped ? null : _sink, LifetimeToken, machine.Id, _log);
 
     // Clear the stopped flag before connecting; Connect() returns immediately while it is set, which
     // would otherwise delay the first connection until the timer fired.
@@ -234,9 +235,13 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
       return;
     }
 
-    // Since updates are pushed via MQTT, only act once none have arrived within the interval.
+    // Since updates are pushed via MQTT, only act once nothing has reached the sink within the interval.
+    // Paced from LastDeliveredAt rather than from the arrival of a frame: PublishAsync suppresses a
+    // status equal to the last one delivered, so a printer pushing byte-identical frames faster than
+    // the interval would keep postponing the keep-alive forever and the host would stop seeing the
+    // machine as online.
     var intervalMs = _timer?.Interval ?? 0;
-    if (_lastStatusUpdate.HasValue && DateTime.UtcNow.Subtract(_lastStatusUpdate.Value).TotalMilliseconds < intervalMs)
+    if (_publisher?.LastDeliveredAt is { } delivered && DateTime.UtcNow.Subtract(delivered).TotalMilliseconds < intervalMs)
       return;
 
     // Quiet for a full interval while connected: re-emit the last status so the host keeps seeing the
@@ -248,8 +253,6 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
       && _mqttClient is { IsConnected: true })
     {
       await publisher.RefreshAsync(LifetimeToken);
-      // Count the re-emit as an update so the heartbeat fires once per interval rather than every tick.
-      _lastStatusUpdate = DateTime.UtcNow;
     }
 
     await _semaphore.WaitAsync();
@@ -317,14 +320,17 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
         .Build();
 
       newClient.ApplicationMessageReceivedAsync += OnMessage;
-      newClient.DisconnectedAsync += OnDisconnected;
+      // Bound to this client instance so the disconnect callback can tell whether the connection it
+      // describes is still the current one.
+      newClient.DisconnectedAsync += args => OnDisconnected(newClient, args);
 
       var result = await newClient.ConnectAsync(mqttClientOptions);
       if (result.ResultCode != MqttClientConnectResultCode.Success)
       {
         _log.Error($"Failed to connect to MQTT server: {result.ResultCode}");
         newClient?.Dispose();
-        await PublishOfflineAsync();
+        // No client is installed, so nothing can have superseded this failure.
+        await PublishOfflineAsync(disconnectedClient: null);
         return;
       }
 
@@ -357,7 +363,7 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
       if (!_stopped)
       {
         _log.Error("Error connecting to Bambu Lab printer", ex);
-        await PublishOfflineAsync();
+        await PublishOfflineAsync(disconnectedClient: null);
       }
 
       newClient?.Dispose();
@@ -423,16 +429,22 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     await Connect();
   }
 
-  async Task OnDisconnected(MqttClientDisconnectedEventArgs args)
+  async Task OnDisconnected(IMqttClient client, MqttClientDisconnectedEventArgs args)
   {
     if (!_stopped)
     {
       _log.Warn($"MQTT client disconnected: {args.Reason}");
-      await PublishOfflineAsync();
+      await PublishOfflineAsync(client);
     }
   }
 
-  async Task PublishOfflineAsync()
+  /// <param name="disconnectedClient">
+  /// The client the disconnect belongs to, or <see langword="null"/> when a connection attempt failed
+  /// before any client was installed. A callback for a retired client must not publish: while it was
+  /// draining, a timer tick may already have reconnected and delivered a live status, and queuing
+  /// Offline after it would leave the host showing a connected printer as offline.
+  /// </param>
+  async Task PublishOfflineAsync(IMqttClient? disconnectedClient = null)
   {
     var publisher = _publisher;
     if (_machine is null || _stopped || publisher is null)
@@ -451,6 +463,12 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
       {
       }
     }
+
+    // Re-check after draining: the drain is exactly the window in which a reconnect can land. A null
+    // _mqttClient means the client was torn down but nothing replaced it, so the machine really is
+    // offline and the status is still owed.
+    if (_mqttClient is { } current && !ReferenceEquals(current, disconnectedClient))
+      return;
 
     await publisher.PublishOfflineAsync(LifetimeToken);
   }
@@ -524,8 +542,6 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
           ElapsedJobTime = elapsedJobTime,
         };
       }
-
-      _lastStatusUpdate = DateTime.UtcNow;
 
       var publisher = _publisher;
       if (publisher is null)
