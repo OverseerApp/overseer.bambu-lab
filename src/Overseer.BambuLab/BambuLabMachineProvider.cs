@@ -236,12 +236,12 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     }
 
     // Since updates are pushed via MQTT, only act once nothing has reached the sink within the interval.
-    // Paced from LastDeliveredAt rather than from the arrival of a frame: PublishAsync suppresses a
+    // Paced from TimeSinceLastDelivery rather than from the arrival of a frame: PublishAsync suppresses a
     // status equal to the last one delivered, so a printer pushing byte-identical frames faster than
     // the interval would keep postponing the keep-alive forever and the host would stop seeing the
-    // machine as online.
+    // machine as online. The clock is monotonic so a backward clock adjustment cannot stall it.
     var intervalMs = _timer?.Interval ?? 0;
-    if (_publisher?.LastDeliveredAt is { } delivered && DateTime.UtcNow.Subtract(delivered).TotalMilliseconds < intervalMs)
+    if (_publisher?.TimeSinceLastDelivery is { } elapsed && elapsed.TotalMilliseconds < intervalMs)
       return;
 
     // Quiet for a full interval while connected: re-emit the last status so the host keeps seeing the
