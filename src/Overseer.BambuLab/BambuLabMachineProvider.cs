@@ -89,7 +89,8 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     // dispatched before StopAsync would resolve the *new* session's sink. The session token makes this
     // publisher permanently dead once its session is cancelled, and the generation lets a disconnect
     // callback tell that its connection has already been replaced.
-    _publisher = new MachineStatusPublisher(() => _stopped ? null : _sink, LifetimeToken, machine.Id, _log);
+    var publisher = new MachineStatusPublisher(() => _stopped ? null : _sink, LifetimeToken, machine.Id, _log);
+    _publisher = publisher;
 
     // Clear the stopped flag before connecting; Connect() returns immediately while it is set, which
     // would otherwise delay the first connection until the timer fired.
@@ -97,7 +98,9 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
 
     StopTimer();
     _timer = new Timer(intervalMs) { AutoReset = true };
-    _timer.Elapsed += OnTimerElapsed;
+    // Bind the tick to this session's publisher rather than letting it read the field when it runs: a
+    // tick already in flight when StopAsync returns would otherwise act on the replacement session.
+    _timer.Elapsed += (_, _) => OnTimerElapsed(publisher);
     _timer.Start();
 
     // Start the initial connection through the same gate the reconnects use, so StopAsync can wait
@@ -171,16 +174,17 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     if (_timer is null)
       return;
 
-    _timer.Elapsed -= OnTimerElapsed;
+    // Disposing is enough to stop the callback: the handler is a closure over this session's publisher,
+    // so there is no method group to subtract, and a disposed timer raises no further ticks.
     _timer.Dispose();
     _timer = null;
   }
 
-  async void OnTimerElapsed(object? sender, ElapsedEventArgs e)
+  async void OnTimerElapsed(MachineStatusPublisher publisher)
   {
     try
     {
-      await SafeTimerTick();
+      await SafeTimerTick(publisher);
     }
     catch (Exception ex)
     {
@@ -190,9 +194,10 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     }
   }
 
-  async Task SafeTimerTick()
+  async Task SafeTimerTick(MachineStatusPublisher publisher)
   {
-    if (_stopped)
+    // A tick that lands after this session was retired must not act on whatever session replaced it.
+    if (_stopped || publisher.IsSessionDead)
       return;
 
     bool shouldReconnect = false;
@@ -209,8 +214,8 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     // Retry a status the sink never accepted. While disconnected this is the only thing that will ever
     // deliver it: no new status is produced, so a failed Offline would otherwise leave the host showing
     // the printer as online for the whole outage.
-    if (_publisher is { NeedsRetry: true } retryPublisher)
-      await retryPublisher.RepublishAsync(LifetimeToken);
+    if (publisher is { NeedsRetry: true })
+      await publisher.RepublishAsync(LifetimeToken);
 
     if (shouldReconnect)
     {
@@ -241,15 +246,14 @@ public sealed class BambuLabMachineProvider(IPluginLogger log) : IMachineProvide
     // the interval would keep postponing the keep-alive forever and the host would stop seeing the
     // machine as online. The clock is monotonic so a backward clock adjustment cannot stall it.
     var intervalMs = _timer?.Interval ?? 0;
-    if (_publisher?.TimeSinceLastDelivery is { } elapsed && elapsed.TotalMilliseconds < intervalMs)
+    if (publisher.TimeSinceLastDelivery is { } elapsed && elapsed.TotalMilliseconds < intervalMs)
       return;
 
     // Quiet for a full interval while connected: re-emit the last status so the host keeps seeing the
     // machine as online even when the printer's next push is byte-identical. PublishAsync would suppress
     // an unchanged snapshot, so the keep-alive goes through RefreshAsync, matching the other providers.
     // A machine that is genuinely idle must stay online; only a real disconnect moves it to Offline.
-    if (_publisher is { } publisher
-      && publisher.LastPublished is { State: not MachineState.Offline }
+    if (publisher.LastPublished is { State: not MachineState.Offline }
       && _mqttClient is { IsConnected: true })
     {
       await publisher.RefreshAsync(LifetimeToken);
